@@ -14,6 +14,7 @@
 #define DEBUG_WIFI    0   // WIFI.cpp      – servidor HTTP / OTA / reconexión
 #define DEBUG_CTRL    0   // Controller.cpp – peso, I/O, estado interno
 #define DEBUG_BLE     1   // BLEQRClient   – BLE scan/connect/QR
+#define DEBUG_NET    1   // NetLink – WiFi supervision, outbox, eventos de red
 
 // ── Macros por módulo ────────────────────────────────────────────
 // Uso:  LOG_MAIN("Mensaje\n")
@@ -24,6 +25,7 @@
 #define LOG_WIFI(fmt, ...)   do { if (DEBUG_WIFI)  Serial.printf(fmt, ##__VA_ARGS__); } while(0)
 #define LOG_CTRL(fmt, ...)   do { if (DEBUG_CTRL)  Serial.printf(fmt, ##__VA_ARGS__); } while(0)
 #define LOG_BLE(fmt, ...)    do { if (DEBUG_BLE)   Serial.printf(fmt, ##__VA_ARGS__); } while(0)
+#define LOG_NET(fmt, ...)   do { if (DEBUG_NET)   Serial.printf(fmt, ##__VA_ARGS__); } while(0)
 
 // Siempre visible — errores críticos (no se puede desactivar)
 #define LOG_ERR(fmt, ...)    Serial.printf("[ERR] " fmt, ##__VA_ARGS__)

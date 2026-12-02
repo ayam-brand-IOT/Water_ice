@@ -81,6 +81,7 @@ private:
     void loopOTA();
     void WiFiLoop();
     void reconnectWiFi();
+    void resetWiFi();
     bool isWiFiConnected();
     float getWeight();
     bool isRTCConnected();

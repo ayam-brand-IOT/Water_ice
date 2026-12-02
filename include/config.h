@@ -48,6 +48,17 @@
 #define U_SSID "CFPP-Iot"
 #define U_PASS ""
 
+
+// ##################### STATION / NETWORK ROBUSTNESS #####################
+#define STATION_NAME     "inbound"   // reported to the backend
+#define FW_NET_VERSION   "net-2.0.9"            // NetLink + BLE task firmware
+
+// QR reader (Raspberry Pi, Rspi_QR_BLE). Must match the Pi's BLE_* settings.
+#define BLEQR_DEVICE_NAME     "QR-Reader"
+#define BLEQR_SERVICE_UUID    "12345678-1234-1234-1234-123456789abc"
+#define BLEQR_DATA_CHAR_UUID  "12345678-1234-1234-1234-123456789abd"  // READ+NOTIFY
+#define BLEQR_REQ_CHAR_UUID   "12345678-1234-1234-1234-123456789abe"  // WRITE
+
 // ##################### BACKEND API #####################
 #define BACKEND_HOST "10.20.30.100"  // Cambiar a la IP del backend
 // #define BACKEND_HOST "192.168.99.58"  // Cambiar a la IP del backend

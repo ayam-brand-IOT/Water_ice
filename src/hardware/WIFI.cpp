@@ -5,11 +5,19 @@
 
 AsyncWebServer server(80);
 
+// Result of the last web upload: the /update handler answers OK only when
+// the image was really written and activated.
+static bool s_webUpdateOk = false;
+
 static void handle_update_progress_cb(AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
   static bool updateOk = false;
 
   if (!index) {
     updateOk = false;
+    s_webUpdateOk = false;
+    // A failed ArduinoOTA (espota) session can leave Update "running"; then
+    // begin() fails and the board used to answer OK and reboot the old image.
+    if (Update.isRunning()) Update.abort();
     int cmd = (filename.indexOf("spiffs") > -1) ? U_SPIFFS : U_FLASH;
     size_t contentLen = request->contentLength();
     if (!Update.begin(contentLen > 0 ? contentLen : UPDATE_SIZE_UNKNOWN, cmd)) {
@@ -33,6 +41,7 @@ static void handle_update_progress_cb(AsyncWebServerRequest *request, String fil
       Update.printError(Serial);
       updateOk = false;
     } else {
+      s_webUpdateOk = true;
       LOG_WIFI("OTA update complete: %u bytes\n", index + len);
     }
   }
@@ -77,16 +86,12 @@ void WIFI::init(const char* ssid, const char* password, const char* hostname, co
 }
 
 void WIFI::setUpWebServer(bool brigeSerial){
-  /*use mdns for host name resolution*/
-  while (!MDNS.begin(hostname)){ // http://esp32.local
-    DEBUG("Error setting up MDNS responder!");
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-  }
-  
-  DEBUG("mDNS responder started Pinche Hugo");
+  // mDNS is started by ArduinoOTA once the station is online (setUpOTA).
+  // The old `while (!MDNS.begin())` loop could spin forever without WiFi.
 
   // Función para autenticación básica en todas las rutas
-  auto checkAuth = [&](AsyncWebServerRequest *request) {
+  // static: the route handlers below keep a reference to it after this function returns
+  static auto checkAuth = [](AsyncWebServerRequest *request) {
     if (!request->authenticate(www_username, www_password)) {
       request->requestAuthentication();
       return false;
@@ -179,7 +184,7 @@ void WIFI::setUpWebServer(bool brigeSerial){
   
   server.on("/update", HTTP_POST, [&checkAuth]( AsyncWebServerRequest *request) {
     if(!checkAuth(request)) return;
-    bool hasError = Update.hasError();
+    bool hasError = Update.hasError() || !s_webUpdateOk;
     AsyncWebServerResponse *response = request->beginResponse(200, "text/plain", hasError ? "FAIL" : "OK");
     response->addHeader("Connection", "close");
     request->send(response);
@@ -210,69 +215,56 @@ String WIFI::getIP(){
   return ip;
 }
 
+// Starts the connection and returns at once: the station must run (scale,
+// pumps, buttons, BLE) with or without WiFi. NetLink supervises it from then
+// on. The old version blocked up to ~16 s and could reboot the board 3 times.
 void WIFI::connectToWiFi(){
-  // Set static IP if provided
-  
+  WiFi.persistent(false);
+  WiFi.setHostname(hostname);
+  WiFi.mode(WIFI_STA);
   #ifdef HAS_STATIC_IP
   WiFi.config(IP_ADDRESS, GATEWAY_ADDRESS, SUBNET_ADDRESS, IPAddress(8, 8, 8, 8));
   #endif
-
-  // Si la contraseña está vacía, conectar a red abierta (sin contraseña)
-  if (strlen(password) == 0) {
-    DEBUG("Connecting to open WiFi network (no password)");
-    WiFi.begin(ssid);
-  } else {
-    WiFi.begin(ssid, password);
-  }
-  uint32_t notConnectedCounter = 0;
-  EEPROM.begin(32);
-  while (WiFi.status() != WL_CONNECTED) {
-    vTaskDelay(2000 / portTICK_PERIOD_MS);
-    DEBUG("Wifi connecting...");
-      
-    notConnectedCounter++;
-    if(notConnectedCounter > 7) { // Reset board if not connected after 5s
-      DEBUG("Resetting due to Wifi not connecting...");
-      const uint8_t num_of_tries = EEPROM.readInt(1);
-      if (num_of_tries == 3) break;          
-      else {
-        EEPROM.writeInt(1, num_of_tries + 1);
-        EEPROM.commit();
-        EEPROM.end();
-        ESP.restart();          
-      }
-    }
-  }
-
-  EEPROM.writeInt(1, 0);
-  EEPROM.commit();
-  EEPROM.end();
-
-  DEBUG(("IP address: " + WiFi.localIP().toString()).c_str());
+  WiFi.setAutoReconnect(true);
+  // If several access points share the SSID, join the strongest one.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  begin();
 }
 
+void WIFI::begin(){
+  if (strlen(password) == 0) WiFi.begin(ssid);   // open network
+  else WiFi.begin(ssid, password);
+}
+
+std::atomic<bool> WIFI::s_otaActive{false};
+
 void WIFI::setUpOTA(){
-  if(isConnected()){
-    ArduinoOTA.setHostname(hostname);
-    ArduinoOTA.onStart([]() {
-    String type;
-    type = ArduinoOTA.getCommand() == U_FLASH ? "sketch" : "filesystem";
-      // NOTE: if updating SPIFFS this would be the place to unmount SPIFFS using SPIFFS.end()
+  if (otaReady || !isConnected()) return;
+  ArduinoOTA.setHostname(hostname);
+  // Default is 1 s per chunk: too short on a lossy plant WiFi link.
+  ArduinoOTA.setTimeout(10000);
+  ArduinoOTA.onStart([]() {
+    s_otaActive = true;
+    String type = ArduinoOTA.getCommand() == U_FLASH ? "sketch" : "filesystem";
     logger.println("Start updating " + type);
-    }).onEnd([]() {
-      logger.println("\nEnd");
-    }).onProgress([](unsigned int progress, unsigned int total) {
-      LOG_WIFI("OTA Progress: %u%%\r", (progress / (total / 100)));
-    }).onError([](ota_error_t error) {
-      LOG_ERR("OTA Error[%u]: ", error);
-      if (error == OTA_AUTH_ERROR) logger.println("Auth Failed");
-      else if (error == OTA_BEGIN_ERROR) logger.println("Begin Failed");
-      else if (error == OTA_CONNECT_ERROR) logger.println("Connect Failed");
-      else if (error == OTA_RECEIVE_ERROR) logger.println("Receive Failed");
-      else if (error == OTA_END_ERROR) logger.println("End Failed");
-    });
-    ArduinoOTA.begin();
-  }
+  }).onEnd([]() {
+    // Stay "active" until ArduinoOTA reboots the board, so the health check
+    // does not mistake the time spent receiving the image for a stuck task.
+    logger.println("\nEnd");
+  }).onProgress([](unsigned int progress, unsigned int total) {
+    LOG_WIFI("OTA Progress: %u%%\r", (progress / (total / 100)));
+  }).onError([](ota_error_t error) {
+    s_otaActive = false;
+    LOG_ERR("OTA Error[%u]: ", error);
+    if (error == OTA_AUTH_ERROR) logger.println("Auth Failed");
+    else if (error == OTA_BEGIN_ERROR) logger.println("Begin Failed");
+    else if (error == OTA_CONNECT_ERROR) logger.println("Connect Failed");
+    else if (error == OTA_RECEIVE_ERROR) logger.println("Receive Failed");
+    else if (error == OTA_END_ERROR) logger.println("End Failed");
+  });
+  ArduinoOTA.begin();
+  otaReady = true;
 }
 
 void WIFI::loopOTA(){
@@ -296,22 +288,20 @@ bool WIFI::isConnected(){
   return WiFi.status() == WL_CONNECTED;
 }
 
+// Non-blocking. Used by NetLink only after the driver's own auto-reconnect
+// has failed for a while: calling WiFi.begin() every few seconds (as before)
+// aborts the association that is in progress.
 void WIFI::reconnect(){
-  // Si la contraseña está vacía, conectar a red abierta (sin contraseña)
-  if (strlen(password) == 0) {
-    DEBUG("Reconnecting to open WiFi network (no password)");
-    WiFi.begin(ssid);
-  } else {
-    WiFi.begin(ssid, password);
-  }
-  uint8_t timeout = 0;
-  vTaskDelay(2000 / portTICK_PERIOD_MS);
-  while ( WiFi.status() != WL_CONNECTED ){
-    vTaskDelay(2000 / portTICK_PERIOD_MS);
-    log_i(" waiting on wifi connection" );
-    timeout++;
-    if (timeout == 2) return;
-  }
+  WiFi.disconnect(false);
+  begin();
+}
+
+// Last resort before rebooting: restart the WiFi driver with a clean state.
+void WIFI::resetDriver(){
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  vTaskDelay(300 / portTICK_PERIOD_MS);
+  connectToWiFi();
 }
 
 void WIFI::DEBUG(const char *message){

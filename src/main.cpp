@@ -2,6 +2,9 @@
 #include "Settings.h"
 #include "IceCompensation.h"
 #include "Debug.h"
+#include "NetLink.h"
+#include "Outbox.h"
+#include <esp_task_wdt.h>
 
 Scheduler runner;
 Controller controller;
@@ -193,32 +196,88 @@ static void resumePausedDispense() {
   LOG_MAIN("Dispensing resumed: %s\n", toteStateName(toteState));
 }
 
+// ==================== Robustness helpers ====================
+
+// After a (re)connection the backend and browsers missed whatever happened
+// while we were offline: tell them where the station is now.
+static void resyncBackend() {
+  wsClient.sendStateChange(toteStateName(toteState));
+  wsClient.sendSettingsCurrent(
+    Settings::getTargetIceKg(),
+    Settings::getTargetWaterKg(),
+    Settings::getMinWeight()
+  );
+}
+
+// Restarts the board only when the station is idle (never mid-cycle) and
+// something that should have recovered by itself did not.
+static void healthCheck() {
+  static uint32_t lastCheck = 0;
+  const uint32_t now = millis();
+  if (now - lastCheck < 1000) return;
+  lastCheck = now;
+  if (toteState != ToteState::IDLE || NetLink::otaActive() || now < 120000) return;
+
+  const char* why = nullptr;
+  // The BLE stack can get wedged after failed connection attempts (it keeps
+  // scanning and never reconnects): a restart clears it. Not more often than
+  // every ~8 min, in case the reader is simply switched off.
+  if (bleQRClient.downForMs() > 150000 && now > 480000)  why = "ble_down_150s";
+  else if (now - bleQRClient.taskBeatMs() > 45000) {
+    static char buf[40];
+    snprintf(buf, sizeof(buf), "ble_task_stuck@%s", bleQRClient.stepName());
+    why = buf;
+  }
+  else if (now - NetLink::netBeatMs() > 120000)          why = "net_task_stuck";
+  else if (now - NetLink::httpBeatMs() > 180000)         why = "http_task_stuck";
+  else if (NetLink::wifiDownForMs() > 15UL * 60 * 1000)  why = "wifi_down_15min";
+  if (!why) return;
+
+  LOG_ERR("Health check failed (%s): restarting\n", why);
+  NetLink::noteRestart(why);
+  delay(200);
+  ESP.restart();
+}
+
+// Last line of defence: if the control loop ever hangs for 15 s the board
+// resets (outputs start LOW and setup() sends the ice machine a STOP pulse).
+static void enableControlWatchdog() {
+  esp_task_wdt_config_t cfg = {};
+  cfg.timeout_ms = 15000;
+  cfg.idle_core_mask = (1 << 0);   // keep watching IDLE0, like the default config
+  cfg.trigger_panic = true;
+  esp_task_wdt_reconfigure(&cfg);
+  enableLoopWDT();
+}
+
 void setup() {
-  // Inicializar controller PRIMERO (configura outputs antes que Serial)
+  // Outputs first (all LOW), then make sure the ice machine is stopped: after
+  // a reset in the middle of a dispense the auger would otherwise keep going
+  // until the network came up (the old code pulsed STOP only at the end).
   controller.init();
+  controller.writeDigitalOutput(ICE_STOP, HIGH);
+  delay(500);
+  controller.writeDigitalOutput(ICE_STOP, LOW);
+
   Settings::load();  // Load persisted ice/water/min-weight targets from NVS
-  
+  Outbox::begin();   // Backend records still waiting to be sent (survive reboots)
+
   for (auto &b : buttons) b.button.begin();
+  controller.setUpIOS();
+
+  // Network: starts in the background. The station runs with or without it.
   controller.setUpWiFi(U_SSID, U_PASS, "tote-inbound");
   controller.connectToWiFi(/* web_server */ true, /* web_serial */ true, /* OTA */ true);
-  
-  // Initialize WebSocket client
   wsClient.begin(BACKEND_HOST, BACKEND_WS_PORT, "/esp32");
   wsClient.setMessageCallback(onWebSocketMessage);
+  NetLink::begin();
 
-  // Initialize BLE QR client – scans for "QR-Reader" peripheral
+  // BLE QR client – own task; QR codes reach this loop through bleQRClient.poll()
+  // ("QR-Reader" peripheral)
   bleQRClient.begin([](const String& qr) -> bool {
-    if (qr == "NO_QR") {
-      LOG_BLE("[BLE-QR] No QR in reader buffer yet\n");
-      return false;
-    }
     LOG_BLE("[BLE-QR] QR received via BLE: %s\n", qr.c_str());
     return setToteIdFromUI(qr);  // true = procesado → BLEQRClient enviará ACK
   });
-
-  controller.setUpIOS();
-
-  xTaskCreatePinnedToCore(communicationTask, "communicationTask", 12000, NULL, 1, &detached_task, 0);
 
   runner.init();
   runner.addTask(buttons_routine);
@@ -235,21 +294,21 @@ void setup() {
   controller.setupPinMode(AO_0, GPIO_MODE_OUTPUT);
   gpio_set_level((gpio_num_t)AO_0, HIGH);
 
-  controller.writeDigitalOutput(ICE_STOP, HIGH);
-  delay(500);
-  controller.writeDigitalOutput(ICE_STOP, LOW);
-
-  LOG_MAIN("Starting...\n");
-
+  enableControlWatchdog();
+  LOG_MAIN("Starting... (%s)\n", FW_NET_VERSION);
 }
 
 void loop() {
   delay(20);
-  controller.task();  // Process Modbus communication
-  wsClient.loop();     // Process WebSocket communication
-  bleQRClient.loop();  // Drive BLE scan / connect state machine
+  controller.task();          // Process Modbus communication
+  wsClient.pollIncoming();    // Backend messages (received by the network task)
+  bleQRClient.poll();         // QR codes (received by the BLE task)
   runner.execute();
+
   handleToteState();
+
+  if (wsClient.takeResyncRequest()) resyncBackend();
+  healthCheck();
 }
 
 void handleToteState(){
@@ -297,17 +356,7 @@ void handleToteState(){
 }
 
 
-void communicationTask(void* pvParameters) {
-  for (;;) {
-    controller.WiFiLoop();
-    
-    if(controller.isWiFiConnected()) {
-      controller.loopOTA();
-    }
-    // printStackUsage(); // Monitor stack usage
-    vTaskDelay(100 / portTICK_PERIOD_MS);
-  }
-}
+// communicationTask() was replaced by NetLink (net + http tasks on core 0).
 
 void onWaterFilling() {
   // Init stage 2 (was stage 1 before)
@@ -508,6 +557,16 @@ void destroyStage3() {
   float raw_kg = controller.getWeight();
   
   // Send data to backend with POST
+  // onCanceled() also runs this destroy step: a canceled cycle has no tote
+  // ID and nothing to record (it used to send an empty record the backend
+  // rejects).
+  if (tote.id[0] == '\0') {
+    LOG_MAIN("No tote ID (canceled cycle): nothing sent to the backend\n");
+    tote = {};
+    LOG_MAIN("Stage 3 destroyed\n");
+    return;
+  }
+
   bool success = createToteInBackend(
     tote.id,
     tote.tote_kg,
@@ -517,10 +576,9 @@ void destroyStage3() {
   );
   
   if (success) {
-    LOG_MAIN("\u2713 Tote created in backend successfully!\n");
+    LOG_MAIN("\u2713 Tote queued for backend (%lu pending)\n", (unsigned long)Outbox::size());
   } else {
-    LOG_MAIN("\u2717 Failed to create tote in backend\n");
-    LOG_MAIN("  Please check backend connection or try again.\n");
+    LOG_ERR("\u2717 Could not queue tote record (NVS)\n");
   }
   
   // Clear data for next tote
@@ -708,59 +766,22 @@ void onCanceled() {
 // ==================== Backend API Functions ====================
 
 bool createToteInBackend(const char* toteId, float tote_kg, float water_kg, float ice_kg, float raw_kg) {
-  if (!controller.isWiFiConnected()) {
-    LOG_ERR("WiFi not connected, cannot create tote in backend\n");
-    return false;
-  }
-
-  HTTPClient http;
-  String url = String(BACKEND_URL) + "/api/totes";
-  
-  LOG_MAIN("\n=== Creating Tote in Backend ===\n");
-  LOG_MAIN("POST: %s\n", url.c_str());
-  
-  // Create JSON payload
-  DynamicJsonDocument doc(512);
+  // Queued, not sent here: the network task sends it and retries until the
+  // backend answers (the Outbox survives reboots). The control loop never
+  // waits for the network, and a WiFi drop no longer loses the record.
+  StaticJsonDocument<256> doc;
   doc["tote_id"] = toteId;
   doc["tote_kg"] = tote_kg;
   doc["water_kg"] = water_kg;
   doc["ice_kg"] = ice_kg;
   doc["raw_kg"] = raw_kg;
-  
+
   String jsonPayload;
   serializeJson(doc, jsonPayload);
-  
-  LOG_MAIN("Payload: %s\n", jsonPayload.c_str());
-  
-  http.begin(url);
-  http.addHeader("Content-Type", "application/json");
-  http.setTimeout(10000); // 10 seconds timeout
-  
-  int httpCode = http.POST(jsonPayload);
-  
-  if (httpCode > 0) {
-    LOG_MAIN("HTTP Response code: %d\n", httpCode);
-    
-    String response = http.getString();
-    LOG_MAIN("Response: %s\n", response.c_str());
-    
-    if (httpCode == 201) {
-      LOG_MAIN("Tote created in backend successfully!\n");
-      http.end();
-      return true;
-    }
-    else if (httpCode == 409) {
-      LOG_MAIN("Tote ID already exists in backend (409 Conflict)\n");
-      http.end();
-      return false;
-    }
-  }
-  else {
-    LOG_ERR("HTTP POST failed: %s\n", http.errorToString(httpCode).c_str());
-  }
-  
-  http.end();
-  return false;
+
+  LOG_MAIN("\n=== Queuing Tote for Backend ===\n");
+  LOG_MAIN("POST /api/totes %s\n", jsonPayload.c_str());
+  return Outbox::push("POST", "/api/totes", jsonPayload);
 }
 
 // WebSocket message handler

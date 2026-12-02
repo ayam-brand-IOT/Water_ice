@@ -10,6 +10,7 @@
 #include <WiFiClient.h>
 #include <ArduinoOTA.h>
 #include <ArduinoJson.h>
+#include <atomic>
 #include "resources/WebFiles.h"
 
 // ERROR MESSAGES
@@ -31,11 +32,13 @@ class WIFI {
     void init(const char* ssid, const char* password, const char* hostname, const char* static_ip = NULL);
     void loopOTA();
     String getIP();
-    void setUpOTA();
-    void reconnect();
+    void setUpOTA();            // once, as soon as the station is online
+    void reconnect();           // non-blocking re-association
+    void resetDriver();         // restart the WiFi driver (last resort)
     bool isConnected();
-    
-    void connectToWiFi();
+    static bool otaActive() { return s_otaActive.load(); }
+
+    void connectToWiFi();       // non-blocking: starts the connection
     bool refreshWiFiStatus();
     bool getConnectionStatus();
     void setUpWebServer(bool brigeSerial = false);
@@ -67,6 +70,9 @@ class WIFI {
 
     bool (*toteIDCallback)(const String&) = NULL;
     bool last_connection_state = false;
+    bool otaReady = false;
+    static std::atomic<bool> s_otaActive;
+    void begin();
     void DEBUG(const char *message);
     void ERROR(ErrorType error);
     String setLayOutInfo(const char* site, String extra_prop = "", String value = "");

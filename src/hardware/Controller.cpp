@@ -47,17 +47,18 @@ void Controller::loopOTA() {
   wifi.loopOTA();
 }
 
+// Network task (NetLink). Non-blocking: reconnection is supervised by NetLink.
 void Controller::WiFiLoop() {
   wifi.loopWS();
-  if (!isWiFiConnected()) {
-    reconnectWiFi();
-    vTaskDelay(500 / portTICK_PERIOD_MS);
-    return;
-  }
+  if (isWiFiConnected()) wifi.setUpOTA();   // no-op once done
 }
 
 void Controller::reconnectWiFi() {
   wifi.reconnect();
+}
+
+void Controller::resetWiFi() {
+  wifi.resetDriver();
 }
 
 bool Controller::isWiFiConnected() {
