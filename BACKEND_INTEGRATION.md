@@ -7,11 +7,17 @@ The **tote_inbound** system has been updated to have the same structure as **tot
 ### 1. Unified Structure
 
 #### New Flow with `ToteState`
-Now both systems (inbound and outbound) use the same state machine:
+Both systems use the same state machine concepts, but the order differs by station:
 
 ```
-IDLE → DISPENSING_ICE → DISPENSING_WATER → WAITING_TOTE_ID → COMPLETED
+Inbound:
+IDLE → DISPENSING_ICE → SETTLING_ICE → DISPENSING_WATER → SETTLING_WATER → WAITING_TOTE_ID → COMPLETED
+
+Outbound:
+IDLE → DISPENSING_WATER → SETTLING_WATER → DISPENSING_ICE → SETTLING_ICE → WAITING_TOTE_ID → COMPLETED
 ```
+
+`PAUSED` is a transient operator-correction state available only from `DISPENSING_ICE` and `DISPENSING_WATER`.
 
 #### Elimination of `ControllerState`
 - Removed switch based on `ControllerState` (IDLE, WATER_FILLING, ICE_FILLING, TOTE_READY)
@@ -33,11 +39,10 @@ IDLE → DISPENSING_ICE → DISPENSING_WATER → WAITING_TOTE_ID → COMPLETED
 ```cpp
 bool createToteInBackend(
   const char* toteId, 
-  uint32_t tote_kg, 
-  uint32_t water_kg, 
-  uint32_t ice_kg, 
-  uint32_t raw_kg, 
-  uint32_t water_out_kg
+  float tote_kg, 
+  float water_kg, 
+  float ice_kg, 
+  float raw_kg
 )
 ```
 
@@ -50,8 +55,7 @@ bool createToteInBackend(
   "tote_kg": 100,
   "water_kg": 50,
   "ice_kg": 30,
-  "raw_kg": 150,
-  "water_out_kg": 0
+  "raw_kg": 180
 }
 ```
 
@@ -81,23 +85,54 @@ bool createToteInBackend(
    └─> Operator presses START
    
 2. DISPENSING_ICE
-   └─> Dispenses ice for 4 seconds
-   └─> Saves ice_out_kg
+   └─> Dispenses ice by weight
+   └─> Uses predictive STOP: current_ice + expected_tail >= target_ice
+
+3. SETTLING_ICE
+   └─> Waits DISPENSE_SETTLING_MS
+   └─> Saves final ice_kg after residual ice falls
+   └─> Updates learned residual ice tail
    
-3. DISPENSING_WATER
-   └─> Fills water for 4 seconds
-   └─> Saves water_out_kg
+4. DISPENSING_WATER
+   └─> Fills water by weight target
+
+5. SETTLING_WATER
+   └─> Waits DISPENSE_SETTLING_MS
+   └─> Saves final water_kg
    
-4. WAITING_TOTE_ID
+6. WAITING_TOTE_ID
    └─> Waits for operator ID via UI
    
-5. COMPLETED
+7. COMPLETED
    └─> Shows summary
    └─> Sends POST to backend
    └─> Returns to IDLE
 ```
 
+### Pause / Resume
+
+- START during `DISPENSING_ICE` or `DISPENSING_WATER` pauses the active dispenser and enters `PAUSED`.
+- START during `PAUSED` resumes the saved dispensing state.
+- START is ignored for pause purposes during `SETTLING_ICE`, `SETTLING_WATER`, `WAITING_TOTE_ID`, `COMPLETED`, `CANCELED`, and `ERROR`.
+- STOP cancels the cycle and performs cleanup.
+
 ### 6. Configuration
+
+#### Dispensing behavior
+
+Water and ice are controlled by weight, not by fixed dispensing time. Both final values are recorded after the pump/ice stop request and a settling delay:
+
+```cpp
+#define DISPENSE_SETTLING_MS 8000UL
+```
+
+Ice uses predictive compensation for residual auger discharge:
+
+```text
+stop_threshold = target_ice_kg - expected_ice_tail_kg
+```
+
+The learned `expected_ice_tail_kg` value is persisted in NVS as `ice_tail`.
 
 #### Backend URL
 In `include/config.h`:
@@ -123,11 +158,11 @@ In `include/config.h`:
 #### Inbound Captures:
 - `tote_id`: Tote ID (entered by operator)
 - `tote_weight`: Initial tote weight
-- `ice_out_kg`: Dispensed ice weight
-- `water_out_kg`: Added water weight
+- `ice_kg`: Dispensed ice weight after settling
+- `water_kg`: Added water weight after settling
 - `raw_kg`: Total weight at completion
 
-**Sends to backend with**: `water_out_kg = 0` (initial)
+**Sends to backend**: `tote_id`, `tote_kg`, `water_kg`, `ice_kg`, `raw_kg`
 
 #### Outbound Captures:
 - `fish_kg`: Fish weight detected automatically
@@ -146,14 +181,20 @@ Transitioning to DISPENSING_ICE
 
 === Stage 1: Dispensing Ice ===
 ....
-Ice dispensed: 30 kg
+Predictive ice stop threshold reached: 21 kg
 Ice dispensing completed
+Transitioning to SETTLING_ICE
+Settling: waiting 8000 ms for residual ice to stop falling...
+Ice dispensed: 30 kg
 Transitioning to DISPENSING_WATER
 
 === Stage 2: Filling Water ===
 ....
-Water filled: 50 kg
+Water at stop request: 49.8 kg
 Water filling completed
+Transitioning to SETTLING_WATER
+Settling: waiting 8000 ms for water/scale to settle...
+Water filled after settling: 50 kg
 Transitioning to WAITING_TOTE_ID
 
 ╔════════════════════════════════════╗
@@ -178,7 +219,7 @@ Raw: 180 kg
 
 === Creating Tote in Backend ===
 POST: http://192.168.100.10:3000/api/totes
-Payload: {"tote_id":"TOTE001","tote_kg":100,"water_kg":50,"ice_kg":30,"raw_kg":180,"water_out_kg":0}
+Payload: {"tote_id":"TOTE001","tote_kg":100,"water_kg":50,"ice_kg":30,"raw_kg":180}
 HTTP Response code: 201
 ✓ Tote created in backend successfully!
 
@@ -195,8 +236,8 @@ HTTP Response code: 201
 1. INBOUND (Entry):
    ├─ Operator places empty tote
    ├─ Presses START
-   ├─ System dispenses ICE → 30 kg
-   ├─ System fills WATER → 50 kg
+   ├─ System dispenses ICE by weight → settles at 30 kg
+   ├─ System fills WATER by weight → settles at 50 kg
    ├─ Operator enters ID: "TOTE001"
    ├─ POST /api/totes (creates record)
    └─ Tote ready for output
@@ -241,10 +282,13 @@ HTTP Response code: 201
 - `src/main.cpp` - Complete restructure:
   - New `handleToteState()`
   - Stage swap (ice/water)
+  - New settling states for ice and water
+  - START pause/resume support during dispensing states
   - New functions: `onIDLE()`, `onWaitingToteID()`, `onCanceled()`
   - New function: `createToteInBackend()`
   - Updated: `onStart()`, `onStop()`, `destroyStage3()`
-- `src/hardware/Controller.h` - Removed `WAITING_START` from enum
+- `src/IceCompensation.*` - Predictive ice stop and learned residual-tail compensation
+- `src/hardware/Controller.h` - Removed `WAITING_START`; added `SETTLING_ICE`, `SETTLING_WATER`, and `PAUSED`
 
 ### 12. Dependencies
 

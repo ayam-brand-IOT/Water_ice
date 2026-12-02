@@ -1,5 +1,6 @@
 #include "main.h"
 #include "Settings.h"
+#include "IceCompensation.h"
 #include "Debug.h"
 
 Scheduler runner;
@@ -14,6 +15,7 @@ extern bool early_init_ran;
 void startICEPump();
 void stopICEPump();
 void onSettlingIce();
+void onSettlingWater();
 
 // Stages
 Stage stage_1(2, initStage1, destroyStage1);
@@ -78,7 +80,11 @@ Task indicator_task(250, TASK_FOREVER, []() {
       ind1 = (tick % 2) ? HIGH : LOW;          // Parpadeo rápido 500 ms
       break;
     case ToteState::SETTLING_ICE:
+    case ToteState::SETTLING_WATER:
       ind1 = (tick % 4 < 2) ? HIGH : LOW;     // Parpadeo medio 1 s (bomba apagada, asentando)
+      break;
+    case ToteState::PAUSED:
+      ind1 = (tick % 12 < 2) ? HIGH : LOW;    // Destello corto: pausado
       break;
     case ToteState::WAITING_TOTE_ID:
       ind1 = (tick % 8 < 4) ? HIGH : LOW;     // Parpadeo lento 1 s
@@ -124,6 +130,7 @@ button_action buttons[] = { stop_btn, start_btn, manual_ice_btn, manual_water_bt
 uint32_t iceTimer = 0UL;
 uint32_t waterTimer = 0UL;
 tote_data tote = {0, 0, 0, 0, 0};
+static ToteState pausedToteState = ToteState::IDLE;
 
 void startICEPump() {
   controller.writeDigitalOutput(ICE_PUMP, HIGH);
@@ -133,6 +140,57 @@ void startICEPump() {
 void stopICEPump() {
   controller.writeDigitalOutput(ICE_STOP, HIGH);
   ice_stop_pulse.restartDelayed(200);
+}
+
+static const char* toteStateName(ToteState state) {
+  switch (state) {
+    case ToteState::DISPENSING_ICE: return "DISPENSING_ICE";
+    case ToteState::DISPENSING_WATER: return "DISPENSING_WATER";
+    case ToteState::SETTLING_ICE: return "SETTLING_ICE";
+    case ToteState::SETTLING_WATER: return "SETTLING_WATER";
+    case ToteState::WAITING_TOTE_ID: return "WAITING_TOTE_ID";
+    case ToteState::COMPLETED: return "COMPLETED";
+    case ToteState::PAUSED: return "PAUSED";
+    case ToteState::CANCELED: return "CANCELED";
+    case ToteState::ERROR: return "ERROR";
+    case ToteState::IDLE:
+    default: return "IDLE";
+  }
+}
+
+static void pauseCurrentDispense() {
+  pausedToteState = toteState;
+
+  if (pausedToteState == ToteState::DISPENSING_ICE) {
+    ice_start_pulse.cancel();
+    controller.writeDigitalOutput(ICE_PUMP, LOW);
+    stopICEPump();
+  } else if (pausedToteState == ToteState::DISPENSING_WATER) {
+    stop_water_routine.cancel();
+    controller.writeDigitalOutput(WATER_PUMP, LOW);
+  }
+
+  toteState = ToteState::PAUSED;
+  wsClient.sendStateChange("PAUSED");
+  LOG_MAIN("Dispensing paused from %s\n", toteStateName(pausedToteState));
+}
+
+static void resumePausedDispense() {
+  const ToteState resumeState = pausedToteState;
+
+  if (resumeState == ToteState::DISPENSING_ICE) {
+    startICEPump();
+  } else if (resumeState == ToteState::DISPENSING_WATER) {
+    controller.writeDigitalOutput(WATER_PUMP, HIGH);
+  } else {
+    LOG_MAIN("No dispensing state saved; cannot resume\n");
+    return;
+  }
+
+  pausedToteState = ToteState::IDLE;
+  toteState = resumeState;
+  wsClient.sendStateChange(toteStateName(toteState));
+  LOG_MAIN("Dispensing resumed: %s\n", toteStateName(toteState));
 }
 
 void setup() {
@@ -213,12 +271,19 @@ void handleToteState(){
       onWaterFilling();
       break;
 
+    case ToteState::SETTLING_WATER:
+      onSettlingWater();
+      break;
+
     case ToteState::WAITING_TOTE_ID:
       onWaitingToteID();
       break;
 
     case ToteState::COMPLETED:
       onToteReady();
+      break;
+
+    case ToteState::PAUSED:
       break;
 
     case ToteState::CANCELED:
@@ -270,10 +335,9 @@ void onWaterFilling() {
 
   if (stage_2.getCurrentStep() == 2) {
     stage_2.destroy();
-    // After water, wait for tote ID
-    toteState = ToteState::WAITING_TOTE_ID;
-    wsClient.sendStateChange("WAITING_TOTE_ID");
-    LOG_MAIN("Transitioning to WAITING_TOTE_ID\n");
+    // Pause before ID: let residual water/scale motion settle.
+    toteState = ToteState::SETTLING_WATER;
+    LOG_MAIN("Transitioning to SETTLING_WATER (%lu ms debounce)\n", (unsigned long)DISPENSE_SETTLING_MS);
   }
 }
 
@@ -289,16 +353,20 @@ void onIceFilling() {
     const float current_weight = controller.getWeight();
 
     
-    if (current_weight < Settings::getTargetIceKg()) {
+    if (!IceCompensation::shouldRequestStop(current_weight)) {
       // Target weight not reached yet
       static uint32_t lastPrint = 0;
       if (millis() - lastPrint > 500) {
-        LOG_MAIN("Ice: %.2f / %.2f kg\r", current_weight, Settings::getTargetIceKg());
+        LOG_MAIN("Ice: %.2f / %.2f kg (stop at %.2f kg)\r",
+                 current_weight,
+                 Settings::getTargetIceKg(),
+                 IceCompensation::getStopThresholdKg());
         lastPrint = millis();
       }
       return;
     }
-    LOG_MAIN("\u2713 Target ice weight reached: %.2f kg\n", current_weight);
+    IceCompensation::recordStopRequest(current_weight);
+    LOG_MAIN("Predictive ice stop threshold reached: %.2f kg\n", current_weight);
     stage_1.nextStep();
   }
 
@@ -306,7 +374,7 @@ void onIceFilling() {
     stage_1.destroy();
     // Pause before water: let residual ice finish falling
     toteState = ToteState::SETTLING_ICE;
-    LOG_MAIN("Transitioning to SETTLING_ICE (8 s debounce)\n");
+    LOG_MAIN("Transitioning to SETTLING_ICE (%lu ms debounce)\n", (unsigned long)DISPENSE_SETTLING_MS);
   }
 }
 
@@ -315,12 +383,13 @@ void onSettlingIce() {
   if (settleStart == 0) {
     settleStart = millis();
     wsClient.sendStateChange("SETTLING_ICE");
-    LOG_MAIN("Settling: waiting 8 s for residual ice to stop falling...\n");
+    LOG_MAIN("Settling: waiting %lu ms for residual ice to stop falling...\n", (unsigned long)DISPENSE_SETTLING_MS);
   }
-  if (millis() - settleStart >= 8000UL) {
+  if (millis() - settleStart >= DISPENSE_SETTLING_MS) {
     settleStart = 0;  // reset for next cycle
     const float ice_settled = controller.getWeight();
     LOG_MAIN("Ice dispensed: %.2f kg\n", ice_settled);
+    IceCompensation::learnFromSettledWeight(ice_settled);
 
     tote.ice_kg = ice_settled;  // Solo el hielo (TARE ya eliminó el peso del tote)
 
@@ -328,6 +397,27 @@ void onSettlingIce() {
     wsClient.sendIceDispensed(tote.ice_kg);
     toteState = ToteState::DISPENSING_WATER;
     LOG_MAIN("Transitioning to DISPENSING_WATER\n");
+  }
+}
+
+void onSettlingWater() {
+  static uint32_t settleStart = 0;
+  if (settleStart == 0) {
+    settleStart = millis();
+    wsClient.sendStateChange("SETTLING_WATER");
+    LOG_MAIN("Settling: waiting %lu ms for water/scale to settle...\n", (unsigned long)DISPENSE_SETTLING_MS);
+  }
+  if (millis() - settleStart >= DISPENSE_SETTLING_MS) {
+    settleStart = 0;
+    const float water_settled = controller.getWeight();
+    LOG_MAIN("Water filled after settling: %.2f kg\n", water_settled);
+
+    tote.water_kg = water_settled;
+    wsClient.sendWaterDispensed(tote.water_kg);
+
+    toteState = ToteState::WAITING_TOTE_ID;
+    wsClient.sendStateChange("WAITING_TOTE_ID");
+    LOG_MAIN("Transitioning to WAITING_TOTE_ID\n");
   }
 }
 
@@ -361,6 +451,7 @@ void onButtonPressed() {
 
 void initStage1() {
   LOG_MAIN("\n=== Stage 1: Dispensing Ice ===\n");
+  IceCompensation::resetCycle();
   // Save initial weight to calculate delta (workaround if TARE doesn't work)
   tote.tote_kg = controller.getWeight();
   LOG_MAIN("Initial weight saved: %.2f kg\n", tote.tote_kg);
@@ -390,20 +481,20 @@ void destroyStage1() {
 void destroyStage2() {
   const float water_out_kg = controller.getWeight();
 
-  LOG_MAIN("Water filled: %.2f kg\n", water_out_kg);
+  LOG_MAIN("Water at stop request: %.2f kg\n", water_out_kg);
 
   tote.water_kg = water_out_kg;
 
   controller.writeDigitalOutput(WATER_PUMP, LOW);
-
-  // Send water dispensed value to frontend
-  wsClient.sendWaterDispensed(tote.water_kg);
 
   LOG_MAIN("Water filling completed\n");
   LOG_MAIN("Stage 2 destroyed\n");
 } 
 
 void destroyStage3() {
+   // Reset the tare
+  controller.clearTare();
+
   // Show all completed tote data
   LOG_MAIN("\n=== Tote Summary ===\n");
   LOG_MAIN("ID: %s\n",    tote.id);
@@ -432,9 +523,6 @@ void destroyStage3() {
     LOG_MAIN("  Please check backend connection or try again.\n");
   }
   
-  // Reset the tare
-  controller.clearTare();
-  
   // Clear data for next tote
   tote = {0, 0, 0, 0, 0};
   LOG_MAIN("Stage 3 destroyed\n");
@@ -452,6 +540,16 @@ button_type handleInputs(button_type override){
 }
 
 void onStart() {
+  if (toteState == ToteState::DISPENSING_ICE || toteState == ToteState::DISPENSING_WATER) {
+    pauseCurrentDispense();
+    return;
+  }
+
+  if (toteState == ToteState::PAUSED) {
+    resumePausedDispense();
+    return;
+  }
+
   if (toteState != ToteState::IDLE) {
     LOG_MAIN("Already in process\n");
     return;
@@ -473,6 +571,7 @@ void onStart() {
 
 void onStop() {
   LOG_MAIN("\n=== STOP pressed ===\n");
+  pausedToteState = ToteState::IDLE;
   
   // Stop all pumps
   stopICEPump();
@@ -586,6 +685,7 @@ void onWaitingToteID() {
 
 void onCanceled() {
   LOG_MAIN("Tote canceled, cleaning up...\n");
+  pausedToteState = ToteState::IDLE;
   
   // Stop pumps
   stopICEPump();
