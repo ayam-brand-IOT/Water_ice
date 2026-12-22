@@ -178,6 +178,58 @@ static void pauseCurrentDispense() {
   LOG_MAIN("Dispensing paused from %s\n", toteStateName(pausedToteState));
 }
 
+// ==================== Early tote ID ====================
+// The reader is asked for the tote ID three times per cycle: once while the
+// ice pours, once while the water pours and, if neither got it, every 3 s at
+// WAITING_TOTE_ID as before. An ID read early is kept here and used the moment
+// the cycle reaches WAITING_TOTE_ID, so the station no longer waits there.
+// The weights are still saved first: the cycle order does not change.
+static char earlyToteId[ID_SIZE] = "";
+static bool askedDuringIce = false;
+static bool askedDuringWater = false;
+
+static void resetEarlyToteId() {
+  earlyToteId[0] = '\0';
+  askedDuringIce = false;
+  askedDuringWater = false;
+}
+
+// States of a running cycle before WAITING_TOTE_ID: an ID read now is kept.
+static bool cycleTakesEarlyId() {
+  switch (toteState) {
+    case ToteState::DISPENSING_ICE:
+    case ToteState::SETTLING_ICE:
+    case ToteState::DISPENSING_WATER:
+    case ToteState::SETTLING_WATER:
+    case ToteState::PAUSED:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// One GET per phase, sent as soon as the reader is connected in that phase.
+static void askReaderEarly(bool& asked, const char* phase) {
+  if (asked || earlyToteId[0] != '\0' || !bleQRClient.isConnected()) return;
+  bleQRClient.requestQR();
+  asked = true;
+  LOG_MAIN("Asking the reader for the tote ID during %s\n", phase);
+}
+
+// QR from the BLE reader. true = taken, so the reader gets its ACK and clears it.
+static bool onReaderQR(const String& qr) {
+  if (toteState == ToteState::WAITING_TOTE_ID) return setToteIdFromUI(qr);
+  if (!cycleTakesEarlyId() || earlyToteId[0] != '\0') return false;
+  if (qr.length() == 0 || qr.length() >= ID_SIZE) return false;
+
+  strncpy(earlyToteId, qr.c_str(), ID_SIZE);
+  earlyToteId[ID_SIZE - 1] = '\0';
+  LOG_MAIN("Tote ID read early (%s): %s\n", toteStateName(toteState), earlyToteId);
+  NetLink::event("qr_early id=%s at=%s", earlyToteId, toteStateName(toteState));
+  wsClient.sendToteValidated(earlyToteId);  // the screen shows it found the tote
+  return true;
+}
+
 static void resumePausedDispense() {
   const ToteState resumeState = pausedToteState;
 
@@ -276,7 +328,7 @@ void setup() {
   // ("QR-Reader" peripheral)
   bleQRClient.begin([](const String& qr) -> bool {
     LOG_BLE("[BLE-QR] QR received via BLE: %s\n", qr.c_str());
-    return setToteIdFromUI(qr);  // true = procesado → BLEQRClient enviará ACK
+    return onReaderQR(qr);  // true = taken -> BLEQRClient sends the ACK
   });
 
   runner.init();
@@ -367,8 +419,9 @@ void onWaterFilling() {
   }
 
   else if (stage_2.getCurrentStep() == 1){
+    askReaderEarly(askedDuringWater, "water");
     const float current_weight = controller.getWeight();
-    
+
     if (current_weight < Settings::getTargetWaterKg()) {
       // Target weight not reached yet
       static uint32_t lastPrint = 0;
@@ -399,9 +452,9 @@ void onIceFilling() {
   }
 
   else if (stage_1.getCurrentStep() == 1){
+    askReaderEarly(askedDuringIce, "ice");
     const float current_weight = controller.getWeight();
 
-    
     if (!IceCompensation::shouldRequestStop(current_weight)) {
       // Target weight not reached yet
       static uint32_t lastPrint = 0;
@@ -623,6 +676,7 @@ void onStart() {
   LOG_MAIN("\n=== System Started ===\n");
 
   // Start with ice dispensing
+  resetEarlyToteId();
   toteState = ToteState::DISPENSING_ICE;
   LOG_MAIN("Transitioning to DISPENSING_ICE\n");
 }
@@ -680,24 +734,27 @@ void setToteID(const String& id) {
   LOG_MAIN("Tote ID set to: %s\n", tote.id);
 }
 
-bool setToteIdFromUI(const String& toteId) {
-  if (toteState != ToteState::WAITING_TOTE_ID) {
-    LOG_MAIN("Cannot set ID, not in WAITING_TOTE_ID state\n");
-    return false;
-  }
-
-  // Copy ID to tote struct
+// Sets the cycle's tote ID and completes it. announce = tell the screen the
+// tote was found (an ID read early already did).
+static void completeWithToteId(const String& toteId, bool announce) {
   memset(tote.id, 0, sizeof(tote.id));
   toteId.substring(0, sizeof(tote.id)-1).toCharArray(tote.id, sizeof(tote.id));
 
   LOG_MAIN("Tote ID set to: %s\n", tote.id);
 
-  // Send validation via WebSocket
-  wsClient.sendToteValidated(tote.id);
+  if (announce) wsClient.sendToteValidated(tote.id);
 
   // Transition to COMPLETED
   toteState = ToteState::COMPLETED;
   wsClient.sendStateChange("COMPLETED");
+}
+
+bool setToteIdFromUI(const String& toteId) {
+  if (toteState != ToteState::WAITING_TOTE_ID) {
+    LOG_MAIN("Cannot set ID, not in WAITING_TOTE_ID state\n");
+    return false;
+  }
+  completeWithToteId(toteId, true);
   return true;
 }
 
@@ -710,6 +767,15 @@ void onIDLE() {
 
 void onWaitingToteID() {
   static uint32_t lastPrompt = 0;
+
+  // Read while the ice or the water poured: use it now, no waiting.
+  if (earlyToteId[0] != '\0') {
+    const String id(earlyToteId);
+    earlyToteId[0] = '\0';
+    LOG_MAIN("Using the tote ID read early: %s\n", id.c_str());
+    completeWithToteId(id, false);
+    return;
+  }
 
   // Show prompt every 3 seconds
   if (millis() - lastPrompt > 3000) {
@@ -751,6 +817,7 @@ void onCanceled() {
   
   // Clear data
   tote = {0, 0, 0, 0, 0};
+  resetEarlyToteId();
   controller.setTare();
   
   // Reset stages
@@ -810,6 +877,7 @@ void onWebSocketMessage(String type, JsonDocument& doc) {
     // Handle commands from backend/browser
     if (strcmp(command, "start") == 0) {
       if (toteState == ToteState::IDLE) {
+        resetEarlyToteId();
         toteState = ToteState::DISPENSING_ICE;
         wsClient.sendStateChange("DISPENSING_ICE");
       }

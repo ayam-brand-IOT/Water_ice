@@ -51,7 +51,7 @@
 
 // ##################### STATION / NETWORK ROBUSTNESS #####################
 #define STATION_NAME     "inbound"   // reported to the backend
-#define FW_NET_VERSION   "net-2.0.9"            // NetLink + BLE task firmware
+#define FW_NET_VERSION   "net-2.0.10"            // NetLink + BLE task firmware
 
 // QR reader (Raspberry Pi, Rspi_QR_BLE). Must match the Pi's BLE_* settings.
 #define BLEQR_DEVICE_NAME     "QR-Reader"

@@ -262,17 +262,63 @@ When completing a cycle, the system collects and prepares the following data for
 
 ### WiFi Configuration
 
-```cpp
-SSID: MFP-Guest24
-Password: testing123
-Hostname: tote-inbound
-```
+- Network: **CFPP-Iot** (`U_SSID` / `U_PASS` in `include/config.h`), station IP `192.168.100.21`.
+- Backend: `BACKEND_HOST` `10.20.30.100` — REST on port 3000, WebSocket on port 3001.
+- Hostname / mDNS: `tote-inbound`.
+- WiFi modem sleep is **off** (`WIFI_PS_NONE`) since `net-2.0.3`: it cut the ping to the station from ~190 ms to ~70 ms and made OTA reliable.
 
 ### Endpoints
 
 - `/`: Main page
 - `/ws`: WebSocket for real-time data
-- OTA: Port 3232
+- `/settings`, `/update_settings`: dispensing settings
+- `POST /update`: firmware upload (HTTP basic auth, `www_username` / `www_password` in `config.h`) — see *OTA Updates*
+- `POST /reset`: restart the board (basic auth)
+- ArduinoOTA: port 3232 (unreliable on the plant WiFi, prefer `POST /update`)
+
+## 📶 Network, backend link and BLE reader (`net-2.0.x`)
+
+Since November 2026 (current firmware **`net-2.0.9`**, `FW_NET_VERSION` in `config.h`) nothing that talks to the network can block the machine. The control loop (core 1: scale, pumps, buttons, lamps) only exchanges queues and flags with three tasks on core 0:
+
+| Task | Does |
+|---|---|
+| `net` (`NetLink`) | WiFi supervision (non-blocking reconnect, driver reset as last resort), OTA, the backend WebSocket, and a **heartbeat every 15 s** with diagnostics |
+| `http` (`NetLink`) | Tote ID validation and the **Outbox** |
+| `bleqr` (`BLEQRClient`) | The link to the camera QR reader (`QR-Reader`, Raspberry Pi running `Rspi_QR_BLE`) |
+
+### Outbox (records are not lost when the network is down)
+
+Every `POST`/`PUT` for the backend goes into a persistent FIFO in NVS (24 items, survives a reboot). The `http` task sends the oldest one:
+
+- **2xx** → sent (`outbox_ok` event).
+- **No answer, 5xx, 408 or 429** → retried with backoff from 2 s doubling up to 60 s (`outbox_retry`).
+- **Any other 4xx** → the backend refused the record: it is **dropped** and reported as `outbox_rejected` (also shown as an error on the station page). The record is **not saved** — check the event text for the reason (e.g. `water_kg must be a non-negative integer`).
+- When the Outbox is full the oldest item is dropped and counted in `outbox_lost`.
+
+### Diagnostics on the backend
+
+The heartbeat carries firmware version, uptime, WiFi (RSSI, channel, BSSID, power-save, drops and reason), WebSocket counters, BLE state (`ble`, `ble_step`, `ble_ups`, `ble_drops`, `ble_reason`, `ble_addr` = stored reader address, `ble_rx_ms`), Outbox size/lost, heap and task stacks, and the last reset reason. Events (`boot`, `wifi_up`, `ws_up/down`, `ble_up/down`, `ble_scan_found`, `ble_scan_none`, `ble_connect_failed`, `ble_setup_failed`, `outbox_*`, …) are sent as `net_event`. Both are visible at:
+
+```bash
+curl http://10.20.30.100:3000/api/stations/health
+```
+
+### BLE reader link
+
+- The station remembers the address of the last reader it connected to (NVS namespace `bleqr`) and tries it first. A connect attempt waits up to **33 s**, longer than Bluedroid's own 30 s timeout: giving up earlier (as before `net-2.0.9`) left the connection request uncancelled in the radio and every later attempt failed at once with `0x85`.
+- If nobody answers at that address, or after 3 failed attempts, it **scans for 15 s** (50 % duty) by name `QR-Reader` / service UUID, connects to what it finds and stores the new address. So replacing the reader Pi needs no change on the station (verified 2026-11-25 when `cam-inbound` moved from a Pi Zero 2 W to a Pi 3B+).
+- Service discovery has its own 8 s timeout; once subscribed the station sends `PING` every 5 s and the reader answers `PONG`; 15 s of silence means the link is dead and it reconnects. Measured: back online 12–14 s after the reader service restarts.
+
+### Self-restarts
+
+Only while the station is `IDLE` (never mid-cycle) and after 2 min of uptime. The reason is saved and reported at the next boot (`boot reset=software why=…`):
+
+| Reason | When |
+|---|---|
+| `ble_down_150s` | Reader link down > 150 s (only after 8 min of uptime, in case the reader is simply off) |
+| `ble_task_stuck@<step>` | BLE task did not tick for 45 s |
+| `net_task_stuck` / `http_task_stuck` | Network task silent for 120 s / 180 s |
+| `wifi_down_15min` | WiFi down for 15 min |
 
 ## 🔧 Installation and Configuration
 
@@ -377,7 +423,13 @@ tote_inbound/
 │   ├── DISPLAY/              # Display library (not currently used)
 │   └── SD/                   # SD library (not currently used)
 ├── src/
-│   ├── main.cpp              # Main loop and state logic
+│   ├── main.cpp              # Main loop, state logic and health-check restarts
+│   ├── NetLink.cpp / .h      # Network tasks: WiFi, WebSocket, heartbeat, HTTP + Outbox
+│   ├── Outbox.cpp / .h       # Persistent FIFO (NVS) of backend POST/PUT requests
+│   ├── BLEQRClient.cpp / .h  # BLE link to the camera QR reader (own task)
+│   ├── websocket_client.cpp  # Backend WebSocket (queued sends, any task)
+│   ├── Settings.cpp / .h     # NVS-persisted dispensing settings
+│   ├── Debug.h               # Per-module serial logging switches
 │   ├── main.h                # Main function declarations
 │   ├── IceCompensation.cpp   # Predictive ice stop and tail learning
 │   ├── IceCompensation.h     # Ice compensation API
@@ -426,13 +478,18 @@ Connect to WebSocket at `ws://tote-inbound.local/ws` to receive weight updates:
 
 ## 🚀 OTA Updates
 
-The system supports Over-The-Air updates:
+Upload over HTTP, **only while the station is `IDLE`** (check `GET /api/stations/health` or the station page), one attempt at a time:
 
-1. Device announces mDNS as `tote-inbound.local`
-2. Use PlatformIO to upload firmware:
 ```bash
-pio run -t upload --upload-port tote-inbound.local
+pio run -e edgebox-esp-100        # build
+curl -u admin:<www_password> -F "firmware=@.pio/build/edgebox-esp-100/firmware.bin" http://192.168.100.21/update
 ```
+
+- It answers `OK` when the image was written (since `net-2.0.3` it reports a failed write instead of a false `OK`), then reboots. Takes ~45–120 s on the plant WiFi.
+- `curl: (55) Send failure: Broken pipe` means the upload was cut and nothing was written: the station keeps the old firmware. Retry once.
+- Confirm with the `fw` field in `GET /api/stations/health` after the reboot.
+- If it keeps failing, flash by USB: `pio run -e edgebox-esp-100 -t upload`.
+- ArduinoOTA / espota (`pio run -t upload --upload-port tote-inbound.local`, port 3232) still works on a good network but timed out repeatedly on the plant WiFi.
 
 ## 📊 Future Implementations
 
@@ -440,7 +497,7 @@ pio run -t upload --upload-port tote-inbound.local
 
 - [x] Implement HTTP client for data submission
 - [ ] Add RTC timestamp
-- [ ] Implement data queue in case of connection loss
+- [x] Implement data queue in case of connection loss (Outbox, `net-2.0.x`)
 - [ ] Historical visualization dashboard
 
 ### ToteState Improvements
@@ -515,6 +572,19 @@ Both indicators are driven by a non-blocking `indicator_task` (TaskScheduler, 25
 - Verify credentials in `config.h`
 - Verify ESP32 is in range
 - Check serial for error messages
+- Check `wifi_drops` / `wifi_reason` / `rssi` in `GET /api/stations/health`
+
+### BLE reader never connects
+
+- Look at the station events in `GET /api/stations/health`:
+  - `ble_scan_none` → the station does not hear the reader: is the reader service running and advertising? Distance / metal between them?
+  - `ble_scan_found addr=… ` followed by `ble_connect_failed` → the reader is heard but the connection fails; the event carries the GATT status.
+  - `ble_setup_failed discovery timeout` on firmware older than `net-2.0.9` after replacing the reader Pi → update the firmware (see *BLE reader link*).
+- `ble_addr` in the heartbeat is the reader address the station has stored.
+
+### Records missing in the backend
+
+- Look for `outbox_rejected` events: the backend refused the record and it was dropped (the event text says why).
 
 ### Silo Stir not responding to DOT commands
 
