@@ -86,7 +86,7 @@ digraph ToteStates {
     SETTLING_ICE -> DISPENSING_WATER [label="Final ice saved"];
     DISPENSING_WATER -> SETTLING_WATER [label="Water target reached"];
     SETTLING_WATER -> WAITING_TOTE_ID [label="Final water saved"];
-    WAITING_TOTE_ID -> COMPLETED [label="ID received via Web"];
+    WAITING_TOTE_ID -> COMPLETED [label="ID from camera (read early\nor now) or via Web"];
     COMPLETED -> IDLE [label="Data sent to DB\nSystem restarted"];
     
     DISPENSING_WATER -> CANCELED [label="STOP pressed", color=red];
@@ -234,7 +234,7 @@ typedef struct {
 
 When completing a cycle, the system collects and prepares the following data for database submission:
 
-- **Tote ID**: Unique identifier entered via web interface
+- **Tote ID**: read by the camera QR reader (during ice, water or at the end), or scanned/typed on the station page
 - **Empty Tote Weight**: Measured at process start
 - **Water Weight**: Settled water weight after `SETTLING_WATER`
 - **Ice Weight**: Settled ice weight after `SETTLING_ICE`
@@ -278,7 +278,7 @@ When completing a cycle, the system collects and prepares the following data for
 
 ## 📶 Network, backend link and BLE reader (`net-2.0.x`)
 
-Since November 2026 (current firmware **`net-2.0.9`**, `FW_NET_VERSION` in `config.h`) nothing that talks to the network can block the machine. The control loop (core 1: scale, pumps, buttons, lamps) only exchanges queues and flags with three tasks on core 0:
+Since November 2026 (current firmware **`net-2.0.10`**, `FW_NET_VERSION` in `config.h`, on the inbound since 2026-12-26) nothing that talks to the network can block the machine. The control loop (core 1: scale, pumps, buttons, lamps) only exchanges queues and flags with three tasks on core 0:
 
 | Task | Does |
 |---|---|
@@ -309,6 +309,22 @@ curl http://10.20.30.100:3000/api/stations/health
 - If nobody answers at that address, or after 3 failed attempts, it **scans for 15 s** (50 % duty) by name `QR-Reader` / service UUID, connects to what it finds and stores the new address. So replacing the reader Pi needs no change on the station (verified 2026-11-25 when `cam-inbound` moved from a Pi Zero 2 W to a Pi 3B+).
 - Service discovery has its own 8 s timeout; once subscribed the station sends `PING` every 5 s and the reader answers `PONG`; 15 s of silence means the link is dead and it reconnects. Measured: back online 12–14 s after the reader service restarts.
 
+### Tote ID from the camera (`net-2.0.10`)
+
+The station asks the camera reader for the tote ID up to **three times per cycle**, instead of only at the end:
+
+| When | How |
+|---|---|
+| 1. While the **ice** pours (`DISPENSING_ICE`) | One `GET`, as soon as the reader is connected in that phase |
+| 2. While the **water** pours (`DISPENSING_WATER`) | One `GET`, only if the first one did not get the ID |
+| 3. At **`WAITING_TOTE_ID`** | As before: a `GET` every 3 s until the ID arrives (camera, phone or typed) |
+
+- An ID read during ice or water (or while settling or paused) is kept, sent to the station page at once (`tote_validated`, so the phone shows the tote), and reported as the event **`qr_early id=… at=<state>`** in `GET /api/stations/health`.
+- The cycle order does not change: ice and water are still measured and saved first. When the cycle reaches `WAITING_TOTE_ID` with an ID already read, it completes straight away, so the station no longer waits there.
+- The camera only hands over a code it saw in the last 5 s (`QR_FRESH_MS` on the reader). If the tote label is not in view when the ice starts, the first attempt answers `NO_QR` and the water attempt or the final wait picks it up.
+- START (new cycle), STOP and a cancel clear an early ID, so it never passes to the next tote.
+- **Known case:** after a STOP, if the canceled cycle had already read the ID and the tote is not moved, the reader will not hand the same code out again until the label has been out of view for ~1.2 s (`QR_DISAPPEAR_RESET_MS`). The next cycle then waits at `WAITING_TOTE_ID`: turn or move the tote briefly, or type the ID on the phone.
+
 ### Self-restarts
 
 Only while the station is `IDLE` (never mid-cycle) and after 2 min of uptime. The reason is saved and reported at the next boot (`boot reset=software why=…`):
@@ -326,6 +342,7 @@ Only while the station is `IDLE` (never mid-cycle) and after 2 min of uptime. Th
 
 - ⚠️ **Git** installed
 - ⚠️ **PlatformIO** installed (VS Code extension or CLI)
+- The platform is **pinned** in `platformio.ini` to pioarduino `54.03.20` (Arduino-ESP32 3.2.0, ESP-IDF 5.4.1), downloaded on the first build. Do not unpin it: from Arduino 3.3.x the ESP32-S3 libraries only ship NimBLE, and `BLEQRClient` uses the Bluedroid GATT client (`esp_gattc_api.h`), so the build fails (seen 2026-12-26).
 - ESP32 toolchain configured
 
 ### Installation Steps
@@ -384,8 +401,8 @@ Edit `include/config.h`:
    - Ice settling and final ice measurement
    - Water filling by weight (Stage 2)
    - Water settling and final water measurement
-   - Tote ID request (Stage 3)
-5. Enter tote ID in web interface
+   - Tote ID: asked to the camera while the ice and the water pour; if neither got it, the station waits for it at the end (Stage 3)
+5. If the station is waiting for the ID: let the camera read the label, or scan or type it on the phone
 6. System will send data to DB and return to IDLE
 
 ### Pause / Resume
@@ -482,8 +499,11 @@ Upload over HTTP, **only while the station is `IDLE`** (check `GET /api/stations
 
 ```bash
 pio run -e edgebox-esp-100        # build
-curl -u admin:<www_password> -F "firmware=@.pio/build/edgebox-esp-100/firmware.bin" http://192.168.100.21/update
+curl -u admin:<www_password> -H "Expect:" -F "firmware=@.pio/build/edgebox-esp-100/firmware.bin;type=application/octet-stream" http://192.168.100.21/update
 ```
+
+- From off site, copy the `.bin` to a machine on CFPP-Iot (the `ffa-station` Pi, through remote.it) and run the `curl` there. `net-2.0.10` went in that way on 2026-12-26: 1.8 MB in 40 s.
+- A failed `pio run` deletes the previous `firmware.bin`: copy a known-good one aside before rebuilding.
 
 - It answers `OK` when the image was written (since `net-2.0.3` it reports a failed write instead of a false `OK`), then reboots. Takes ~45–120 s on the plant WiFi.
 - `curl: (55) Send failure: Broken pipe` means the upload was cut and nothing was written: the station keeps the old firmware. Retry once.
